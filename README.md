@@ -23,7 +23,9 @@ is generated **strictly from retrieved passages** — if nothing relevant exists
 
 LLMs don't know your private documents. Fine-tuning is expensive, slow, and goes stale the moment a
 document changes. RAG solves this at inference time: retrieve first, then generate. This repo is a
-**minimal, fully readable implementation** of that idea — one file, ~400 lines, running entirely on CPU —
+**minimal, fully readable implementation** of that idea — ~400 lines split into six focused modules
+(`documents` → `kb_index` → `retrieval` → `agent` → `ui`, with `app.py` as the entry point), running
+entirely on CPU —
 pushed one step further: the retrieval step is wrapped as a **tool** the LLM chooses to call, which makes
 it a small but real **agent**, not a fixed pipeline.
 
@@ -33,11 +35,14 @@ it a small but real **agent**, not a fixed pipeline.
   and *what* to search each turn (query rewrite included: pronouns like "他" get resolved into standalone
   queries), enabling genuine multi-turn follow-up questions
 - **Hybrid retrieval (BM25 + dense)** — dense embeddings miss rare proper nouns and terse follow-ups;
-  BM25 rescues them. Fusion: `0.7 × cosine + 0.3 × max-normalized BM25` over the union of both candidate sets
-- **Relevance gating** — a candidate enters the generation stage only if `cosine ≥ 0.40` (strong semantic
-  match) **or** `normalized BM25 ≥ 0.5` (strong lexical match). On a held-out sample, relevant questions
-  scored **0.50–0.57** cosine while irrelevant ones scored **0.19–0.27** and are all blocked — refusal is
-  enforced by retrieval, not by pleading in the prompt
+  BM25 rescues them. Fusion: `0.7 × cosine + 0.3 × lexical match ratio` over the union of both candidate
+  sets, where the lexical match ratio is `BM25 score ÷ query-IDF ceiling` (see next point)
+- **Relevance gating** — a candidate enters the generation stage only if `cosine ≥ 0.45` (strong semantic
+  match) **or** `BM25 ÷ query-IDF ceiling ≥ 0.45` (strong lexical match). Both thresholds depend only on the
+  query, never on the candidate set, so the gate cannot be "won" by whatever chunk happens to rank first.
+  Measured on real bge vectors: relevant questions score **0.56–0.60** cosine while irrelevant ones stay at
+  **0.17–0.42**; a hit that does slip through still has to survive the generation-time rule that **finds
+  nothing → refuses to answer** (no evidence, no answer).
 - **Graceful degradation** — no API key? It automatically falls back to pure-retrieval mode, so the pipeline
   is still fully demonstrable offline
 - **Persistent index** — FAISS index + chunks are saved to `kb_store/`; restarts don't re-index
@@ -46,8 +51,10 @@ it a small but real **agent**, not a fixed pipeline.
   never leave the machine during indexing
 
 A real rescue case from testing: the follow-up *"那他量化时用的什么工具链？"* scores only **0.347** cosine
-(below the gate — dense retrieval fails on terse, pronoun-laden queries) but **1.01 BM25** on the correct
-chunk, so the gate's lexical path lets it through and the agent answers "RKNN" correctly instead of hallucinating.
+(below the gate — dense retrieval fails on terse, pronoun-laden queries) but **0.62 of the query's IDF
+ceiling** on the correct chunk (raw BM25 1.01), so the gate's lexical path lets it through and the agent
+answers "RKNN" correctly instead of hallucinating. Query-side stopwords are stripped first, otherwise
+filler words like "什么/多少" would dilute the ratio and make an absolute threshold unusable.
 
 ## Quick start
 
@@ -73,8 +80,8 @@ Documents → read_file() → chunk_text(300/50) → SentenceTransformer → nor
 User turn → GLM-4-Flash (function calling) ──decides──▶ search_knowledge_base(query)
                                                         ├─ dense: FAISS top-8
                                                         ├─ sparse: BM25 top-8
-                                                        ├─ fuse: 0.7·cos + 0.3·bm25_norm
-                                                        └─ gate: cos≥0.40 or bm25_norm≥0.5
+                                                        ├─ fuse: 0.7·cos + 0.3·lex_ratio
+                                                        └─ gate: cos≥0.45 or lex_ratio≥0.45
             ◀── tool result (top-3 chunks or "nothing found") ──┘
 Agent loop (≤3 rounds) → final answer + source evidence
 ```
@@ -98,11 +105,12 @@ Vectors are L2-normalised, so inner product == cosine similarity — no extra di
 
 | Parameter | Location | Effect of increasing |
 |---|---|---|
-| `CHUNK_SIZE` | top of `app.py` | More context per hit, lower retrieval precision |
-| `CHUNK_OVERLAP` | top of `app.py` | Fewer severed sentences, more redundancy |
-| `TOP_K` | top of `app.py` | More evidence for the LLM, more noise too |
-| `SIM_THRESHOLD` | top of `app.py` | Stricter semantic gate → fewer irrelevant contexts, more false refusals |
-| `BM25_WEIGHT` | top of `app.py` | More weight on lexical matches, less on semantics |
+| `CHUNK_SIZE` | `config.py` | More context per hit, lower retrieval precision |
+| `CHUNK_OVERLAP` | `config.py` | Fewer severed sentences, more redundancy |
+| `TOP_K` | `config.py` | More evidence for the LLM, more noise too |
+| `SIM_THRESHOLD` | `config.py` | Stricter semantic gate → fewer irrelevant contexts, more false refusals |
+| `BM25_GATE_RATIO` | `config.py` | Stricter lexical gate (`BM25 ÷ query-IDF ceiling`) → fewer incidental word-overlap hits |
+| `BM25_WEIGHT` | `config.py` | More weight on lexical matches, less on semantics |
 | `temperature` | `call site` | Higher = more creative, less faithful — keep low for RAG |
 
 ## What I'd do next
@@ -202,11 +210,12 @@ python app.py
 
 | 参数 | 位置 | 作用 | 调大的影响 |
 |---|---|---|---|
-| `CHUNK_SIZE` | app.py 顶部 | 文本块长度（300 字符） | 块更大→上下文更完整但检索精度下降 |
-| `CHUNK_OVERLAP` | app.py 顶部 | 块间重叠（50 字符） | 防止关键句被切断，过大则冗余 |
-| `TOP_K` | app.py 顶部 | 召回块数（3） | 提供给模型更多依据，但可能引入噪音 |
-| `SIM_THRESHOLD` | app.py 顶部 | 语义门控阈值（0.40） | 更严格→无关内容更难进入生成，但误拒答变多 |
-| `BM25_WEIGHT` | app.py 顶部 | 混合检索中 BM25 权重（0.3） | 词面匹配权重更大，语义权重更小 |
+| `CHUNK_SIZE` | config.py 顶部 | 文本块长度（300 字符） | 块更大→上下文更完整但检索精度下降 |
+| `CHUNK_OVERLAP` | config.py 顶部 | 块间重叠（50 字符） | 防止关键句被切断，过大则冗余 |
+| `TOP_K` | config.py 顶部 | 召回块数（3） | 提供给模型更多依据，但可能引入噪音 |
+| `SIM_THRESHOLD` | config.py 顶部 | 语义门控阈值（0.45） | 更严格→无关内容更难进入生成，但误拒答变多 |
+| `BM25_GATE_RATIO` | config.py 顶部 | 词面门控阈值（0.45，BM25 分 ÷ 查询词 IDF 上界） | 更严格→单纯撞词的片段更难进入生成 |
+| `BM25_WEIGHT` | config.py 顶部 | 混合检索中 BM25 权重（0.3） | 词面匹配权重更大，语义权重更小 |
 | `temperature` | call_llm 里 | 生成随机度（0.1） | 越低越严谨，RAG 场景要低 |
 
 ## 五、常见坑
@@ -218,20 +227,4 @@ python app.py
 - **PDF 提取出乱码/空**：扫描版 PDF 没有文字层，换文字版 PDF 或 txt
 - **faiss 装不上**：确认 python 3.10，用 `pip install faiss-cpu` 而不是 faiss
 
-## 附录：手动补齐 1_Pooling/config.json
 
-部分镜像源下载的模型包不含 `1_Pooling` 目录，会导致新版 sentence-transformers 报
-`Pooling.__init__() missing 'embedding_dimension'`。新建 `bge-small-zh-v1.5\1_Pooling\config.json`：
-
-```json
-{
-  "word_embedding_dimension": 512,
-  "pooling_mode_cls_token": true,
-  "pooling_mode_mean_tokens": false,
-  "pooling_mode_max_tokens": false,
-  "pooling_mode_mean_sqrt_len_tokens": false,
-  "pooling_mode_weightedmean_tokens": false,
-  "pooling_mode_lasttoken": false,
-  "include_prompt": true
-}
-```
